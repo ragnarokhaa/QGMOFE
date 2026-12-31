@@ -1,3 +1,28 @@
+# 从玉林 v4 最佳权重做短程微调
+
+已有 v4 的 best.pt 时，优先运行本节。下面的从头训练配置是独立消融实验。DATA 指向原训练所用目录，建议保持原批量和设备数。示例使用单卡，每卡 4 张。
+
+```bash
+export DATA=/data/Yulin/data
+export OUT=/data/Yulin/runs/v4_ft
+python test_yulin.py
+python run.py train --data "$DATA" --finetune /data/Yulin/runs/v4/best.pt \
+  --out "$OUT" --footprint --batch 4 --warmup 1 --epochs 12 --patience 5 --seed 42
+cat "$OUT/comparison.json"
+```
+
+--finetune 严格加载原模型，继承骨干、宽度、注意力网格、路由及正类权重。可选 --footprint 引入零初始化残差头，兼容最初的 v4。冻结光学主干并保持 eval，光学细节分支仍可训练。其余参数用新 AdamW 优化器，学习率 5e-5，衰减参数的权重衰减 0.01，解码器使用 10% 通道丢弃。保持原始坡度，增加轻微 RGB 通道扰动。默认不启用额外背景惩罚。若需区分细化头收益，另建目录，去掉 --footprint 运行相同命令。
+
+1. 首次更新前在 val 上生成 baseline.json。先核对固定阈值 0.5 的 IoU 与原始结果。若明显不符，核对分区、权重、精度及数据路径。
+2. 在 val 上以 0.01 步长扫描 0.05 至 0.95，按最优 IoU 调度和早停。best.pt 按固定 0.5 选取，best_calibrated.pt 按扫描结果选取。两者都包含第 0 轮（原模型）作为候选。没有严格提高时保留原结果。comparison.json 中的 fixed_gain_pp 和 calibrated_gain_pp 分别是同口径验证增益，单位为百分点。零增益表示尚未超过对应基线。验证集选模不能保证测试集表现。
+3. 中断后可用下列第一条命令恢复。选定方案后再用第二条评估一次独立测试集。测试时从权重读取验证阈值。
+
+```bash
+python run.py train --data "$DATA" --checkpoint "$OUT/last.pt" --out "$OUT" --batch 4 --epochs 12 --patience 5
+python run.py eval --data "$DATA" --checkpoint "$OUT/best_calibrated.pt" --calibrated --split test --out "$OUT/test_eval"
+```
+
+
 ## 玉林新增实验 C · 低坡度建筑与高坡度背景
 
 从本地 Yulin512_GE25 的 manifest.csv 按原顺序筛出 train 后每隔 61 片抽取一张，共 130 张。351,534 个目标像元中有 161,930 个低于 25°。10,912,222 个达到 25° 的有效像元中有 10,722,618 个属于背景。这是样本统计，不能代表模型误检率。

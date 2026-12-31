@@ -60,7 +60,14 @@ def arguments():
     p.add_argument('--calibrated', action='store_true', help='evaluate at checkpoint validation cutoff')
     p.add_argument('--slope-contrast', type=float, default=0., help='weight for low-slope positives and steep hard backgrounds')
     p.add_argument('--keep-slope', action='store_true', help='skip slope blur and quantization')
+    p.add_argument('--finetune', type=Path, help='start a new regularized run from a v4 best.pt')
     a = p.parse_args()
+    if a.finetune:
+        if a.mode != 'train' or a.checkpoint or a.weights or a.rgb_only:
+            p.error('--finetune requires train without --checkpoint, --weights or --rgb-only')
+        if a.out.resolve() == a.finetune.resolve().parent or any(
+                (a.out / f).exists() for f in ('best.pt', 'last.pt', 'best_calibrated.pt', 'history.jsonl', 'baseline.json')):
+            p.error('use a fresh --out directory separate from the source weights')
     if not math.isfinite(a.slope_contrast) or a.slope_contrast < 0:
         p.error('invalid slope contrast weight')
     if a.slope_contrast and a.rgb_only:
@@ -128,7 +135,19 @@ def main():
                 raise ValueError('No stored validation cutoff. Run eval --split val --scan first and pass --threshold.')
             a.threshold = ck['val_threshold']
         a.pos_weight = ck.get('pos_weight', a.pos_weight)
-    init = not ck and a.mode == 'train' and config['backbone'] == 'dino'
+    profile = ck.get('finetune', {})
+    source = None
+    if a.finetune:
+        source = torch.load(a.finetune, map_location='cpu', weights_only=True)
+        if source.get('version') != CHECKPOINT_VERSION or source['config'].get('rgb_only'):
+            raise ValueError('Expected a multimodal v4 checkpoint')
+        config = dict(source['config'])
+        config['footprint'] = bool(config.get('footprint') or a.footprint)
+        a.pos_weight = source.get('pos_weight', a.pos_weight)
+        profile = dict(source_epoch=source.get('epoch'), lr=5e-5, decay=0.01, dropout=0.10)
+    if profile:
+        a.keep_slope = True
+    init = not source and not ck and a.mode == 'train' and config['backbone'] == 'dino'
     if init and world > 1 and rank:
         dist.barrier()
     net = QGMoFE(**config, pretrained=init, weights=a.weights if init else None)
@@ -136,6 +155,18 @@ def main():
         dist.barrier()
     if ck:
         net.load_state_dict(ck.pop('model'))
+    if source:
+        # Strictly validate all old keys. Only a new, zero-initialized head can be absent.
+        state = source.pop('model')
+        if config['footprint'] and not source['config'].get('footprint'):
+            if any(k.startswith('footprint.') for k in state):
+                raise ValueError('Inconsistent footprint metadata')
+            state.update({'footprint.' + k: v for k, v in net.footprint.state_dict().items()})
+        net.load_state_dict(state, strict=True)
+        del state, source
+    if profile:
+        net.opt.requires_grad_(False)
+        net.decoder_dropout = profile['dropout']
     net.to(device)
     model = DistributedDataParallel(net, device_ids=[local] if cuda else None) if world > 1 else net
     bf16 = not a.fp32 and cuda and torch.cuda.is_bf16_supported()
@@ -147,6 +178,8 @@ def main():
         ds = Yulin(a.data, split, augment=train, limit=a.limit)
         if train and (a.keep_slope or a.slope_contrast) and hasattr(ds, 'keep_slope'):
             ds.keep_slope = True
+        if profile and train and hasattr(ds, 'color_jitter'):
+            ds.color_jitter = True
         sampler = None
         if world > 1:
             sampler = DistributedSampler(ds, seed=a.seed) if train else range(rank, len(ds), world)
@@ -156,6 +189,8 @@ def main():
 
     def run(dl, train=False, warmup_epochs=0):
         model.train(train)
+        if profile:
+            net.opt.eval()
         if not train and world > 1:
             for buf in net.buffers():
                 dist.broadcast(buf, 0)
@@ -165,7 +200,7 @@ def main():
         scan = a.scan or (not train and a.mode == 'train')
         cutoff = math.log(a.threshold / (1 - a.threshold))
         if scan:
-            thresholds = [i / 100 for i in range(10, 91, 5)]
+            thresholds = [i / 100 for i in (range(5, 96) if profile else range(10, 91, 5))]
             edges = torch.tensor([math.log(t / (1 - t)) for t in thresholds], device=device)
             bins_n = len(thresholds) + 1
             hist = torch.zeros(2 * bins_n, device=device, dtype=torch.long)
@@ -233,10 +268,10 @@ def main():
                     print(f'{i + 1}/{len(dl)} loss={loss.item():.4f}', flush=True)
                 if export:
                     for j, name in enumerate(names):
-                        _, profile = dl.dataset.read('mask', name)
-                        profile.update(dtype='uint8', count=1, nodata=255, compress='deflate')
+                        _, raster_profile = dl.dataset.read('mask', name)
+                        raster_profile.update(dtype='uint8', count=1, nodata=255, compress='deflate')
                         mask = pred[j].byte().masked_fill(~valid[j], 255).cpu().numpy()
-                        with rasterio.open(folder / f'{name}.tif', 'w', **profile) as dst:
+                        with rasterio.open(folder / f'{name}.tif', 'w', **raster_profile) as dst:
                             dst.write(mask, 1)
                         if 'routing' in out:
                             values = {k: out[k][j].float().tolist() for k in ('quality', 'routing')}
@@ -273,6 +308,7 @@ def main():
             for i, th in enumerate(thresholds, 1):
                 tp, fp = sum(pos[i:]), sum(neg[i:])
                 curve.append(dict(threshold=th, IoU=tp / max(1, sum(pos) + fp),
+                                  F1=2 * tp / max(1, sum(pos) + tp + fp),
                                   precision=tp / max(1, tp + fp), recall=tp / max(1, sum(pos))))
             metrics['curve'] = curve
             metrics['recommended'] = max(curve, key=lambda x: (x['IoU'], -abs(x['threshold'] - .5)))
@@ -284,7 +320,12 @@ def main():
             print(metrics)
             (a.out / f'{a.split}.json').write_text(json.dumps(metrics, indent=2))
     else:
-        opt, scheduler = optimizer_for(net)
+        if profile:
+            opt, scheduler = optimizer_for(net, lr=profile['lr'], weight_decay=profile['decay'])
+            scheduler.patience = 1
+            scheduler.factor = 0.5
+        else:
+            opt, scheduler = optimizer_for(net)
         stale = ck.get('stale', 0)
         warmup_epochs = ck.get('warmup', min(a.warmup, max(0, a.epochs - 1)))
         if ck:
@@ -298,6 +339,21 @@ def main():
         best_cal = ck.get('best_cal', -1.)
         train_dl = loader('train')
         val_dl = loader('val')
+        if a.finetune:
+            baseline = run(val_dl)
+            profile.update(base_fixed=baseline['IoU'], base_cal=baseline['recommended']['IoU'])
+            best = baseline['IoU']
+            best_cal = baseline['recommended']['IoU']
+            scheduler.step(best_cal)
+            if rank == 0:
+                print('Source validation', best, baseline['recommended'], flush=True)
+                (a.out / 'baseline.json').write_text(json.dumps(baseline, indent=2))
+                initial = dict(version=CHECKPOINT_VERSION, epoch=0, config=config, model=net.state_dict(),
+                               best=best, best_cal=best_cal, val_threshold=baseline['recommended']['threshold'],
+                               finetune=profile, pos_weight=a.pos_weight, keep_slope=True,
+                               slope_contrast=a.slope_contrast, hard_negative=a.hard_negative)
+                for filename in ('best.pt', 'best_calibrated.pt'):
+                    save(initial, a.out / filename)
         for epoch in range(ck.get('epoch', 0) + 1, a.epochs + 1):
             if world > 1:
                 train_dl.sampler.set_epoch(epoch)
@@ -305,12 +361,12 @@ def main():
             rates = [opt.param_groups[0]['lr'], opt.param_groups[2]['lr']]
             val = run(val_dl)
             if epoch >= max(1, warmup_epochs):
-                scheduler.step(val['IoU'])
+                scheduler.step(val['recommended']['IoU'] if profile else val['IoU'])
             improved = val['IoU'] > best
-            stale = 0 if improved else stale + 1
             best = max(best, val['IoU'])
             calibrated = val.get('recommended', val)
             improved_cal = calibrated['IoU'] > best_cal
+            stale = 0 if (improved_cal if profile else improved) else stale + 1
             best_cal = max(best_cal, calibrated['IoU'])
             if rank == 0:
                 row = dict(epoch=epoch, train_lrs=rates, stale=stale, train=train, val=val,
@@ -319,7 +375,7 @@ def main():
                 if a.mode != 'smoke':
                     with (a.out / 'history.jsonl').open('a') as f:
                         f.write(json.dumps(row) + '\n')
-                    state = dict(version=CHECKPOINT_VERSION, stale=stale, warmup=warmup_epochs,
+                    state = dict(version=CHECKPOINT_VERSION, finetune=profile, stale=stale, warmup=warmup_epochs,
                                  config=config, pos_weight=a.pos_weight, model=net.state_dict(),
                                  epoch=epoch, best=best, hard_negative=a.hard_negative,
                                  slope_contrast=a.slope_contrast, keep_slope=bool(a.keep_slope or a.slope_contrast),
@@ -330,9 +386,17 @@ def main():
                         save(state, a.out / 'best.pt')
                     save(dict(**state, optimizer=opt.state_dict(), scheduler=scheduler.state_dict()),
                          a.out / 'last.pt')
+                    if profile:
+                        summary = dict(source_epoch=profile['source_epoch'], epochs_run=epoch,
+                                       source_fixed=profile['base_fixed'], source_calibrated=profile['base_cal'],
+                                       best_fixed=best, best_calibrated=best_cal,
+                                       fixed_gain_pp=100 * (best - profile['base_fixed']),
+                                       calibrated_gain_pp=100 * (best_cal - profile['base_cal']))
+                        (a.out / 'comparison.json').write_text(json.dumps(summary, indent=2))
+                        print('Validation comparison', summary, flush=True)
             if a.patience and stale >= a.patience:
                 if rank == 0:
-                    print(f'Early stopping at epoch {epoch}, best validation IoU {best:.6f}')
+                    print(f'Early stopping at epoch {epoch}, best fixed IoU {best:.6f}, best calibrated IoU {best_cal:.6f}')
                 break
             if a.mode == 'smoke':
                 break

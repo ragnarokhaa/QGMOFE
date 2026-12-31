@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import torch._dynamo  # load once before temporary sys.modules patches
 import model
 import run
 import test_v3
@@ -80,8 +81,40 @@ def test_calibration():
         assert result['threshold'] == ck['val_threshold'] and 'curve' not in result
 
 
+def test_finetune():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(model, 'ResNet', test_v3.Tiny), patch.dict(
+            sys.modules, {'dataset': SimpleNamespace(Yulin=test_v3.synthetic), 'rasterio': SimpleNamespace()}):
+        src, dst = Path(tmp) / 'best.pt', Path(tmp) / 'new'
+        cfg = dict(backbone='resnet', width=32, grid=8, rgb_only=False, top_k=0)
+        old = model.QGMoFE(**cfg)
+        torch.save(dict(version=4, config=cfg, model=old.state_dict(), epoch=16, pos_weight=5.), src)
+
+        def invoke(n, *args):
+            with patch.object(sys, 'argv', ['run.py', 'train', '--cpu', '--out', str(dst), '--workers', '0',
+                                            '--epochs', str(n), *args]):
+                run.main()
+        invoke(1, '--finetune', str(src), '--footprint')
+        invoke(2, '--checkpoint', str(dst / 'last.pt'))
+        base = json.loads((dst / 'baseline.json').read_text())
+        assert len(base['curve']) == 91 and base['curve'][45]['IoU'] == base['IoU']
+        rows = [base] + [json.loads(line)['val'] for line in (dst / 'history.jsonl').read_text().splitlines()]
+        last = torch.load(dst / 'last.pt', map_location='cpu', weights_only=True)
+        assert last['finetune']['source_epoch'] == 16 and last['keep_slope']
+        assert last['pos_weight'] == 5. and last['config']['footprint']
+        for k, v in old.opt.state_dict().items():
+            assert torch.equal(v, last['model']['opt.' + k])
+        fixed = torch.load(dst / 'best.pt', map_location='cpu', weights_only=True)
+        cal = torch.load(dst / 'best_calibrated.pt', map_location='cpu', weights_only=True)
+        summary = json.loads((dst / 'comparison.json').read_text())
+        assert summary['fixed_gain_pp'] >= 0 and summary['calibrated_gain_pp'] >= 0
+        assert fixed['best'] == max(r['IoU'] for r in rows)
+        assert cal['best_cal'] == max(r['recommended']['IoU'] for r in rows)
+        assert cal['val_threshold'] == rows[cal['epoch']]['recommended']['threshold']
+
+
 if __name__ == '__main__':
     torch.set_num_threads(2)
+    test_finetune()
     test_contrast()
     test_refiner()
     test_penalty()

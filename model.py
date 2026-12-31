@@ -299,6 +299,7 @@ class QGMoFE(nn.Module):
             refine_in = width + 2 * d_half
         else:
             refine_in = width + d_half
+        self.decoder_dropout = 0.0
         self.decode = nn.ModuleList(conv(width, width) for _ in dims)
         self.side = nn.ModuleList(nn.Conv2d(width, 1, 1) for _ in dims)
         self.neck = conv(4 * width, width)
@@ -346,7 +347,7 @@ class QGMoFE(nn.Module):
         for f, layer in zip(reversed(fused), reversed(self.decode)):
             if pyramid:
                 f = f + resize(pyramid[0], f.shape[-2:])
-            pyramid.insert(0, layer(f))
+            pyramid.insert(0, F.dropout2d(layer(f), self.decoder_dropout, self.training))
         out['aux'] = [head(f)[:, 0] for head, f in zip(self.side, pyramid)]
         neck = resize(self.neck(combine(pyramid)), half_size)
         skips = [neck, opt_h] if self.rgb_only else [neck, opt_h, geo_h]

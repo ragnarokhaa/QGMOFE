@@ -57,6 +57,7 @@ class Yulin(Dataset):
         self.ids = listing.split()[:limit]
         self.augment = augment
         self.keep_slope = False
+        self.color_jitter = False
         self.packed = not (self.root / 'rgb').is_dir()
         self.archive = None
         self.pid = None
@@ -122,6 +123,10 @@ class Yulin(Dataset):
         valid_t = torch.from_numpy(valid)
         target = torch.from_numpy(y[0]).long()
         if self.augment:
+            if self.color_jitter and random.random() < 0.5:
+                # Small independent channel shifts for cross-region acquisition differences.
+                gain = torch.empty(3, 1, 1).uniform_(0.93, 1.07)
+                x = (x * gain + random.uniform(-0.025, 0.025)).clamp(0, 1) * valid_t
             x = degrade(x, True, valid_t)
             if not self.keep_slope:
                 z = degrade(z, False, valid_t)
