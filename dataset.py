@@ -33,7 +33,7 @@ def degrade(x, optical, valid_mask=None):
             return _masked_blur(x, valid_mask, 9, [random.uniform(1.0, 2.5)] * 2)
         return _masked_blur(x, valid_mask, 5, [random.uniform(0.5, 1.2)] * 2)
     if not optical:
-        # 1.5-degree quantization (90 / 60 = 1.5) preserves the 25-degree footprint label boundary.
+        # 1.5-degree quantization (90 / 60 = 1.5) can shift near-threshold values.
         return ((x * 60.0).round() / 60.0) * vf
     if op == 1:
         return x.lerp(torch.ones_like(x), random.uniform(.15, .40)) * vf
@@ -56,6 +56,7 @@ class Yulin(Dataset):
                 listing = archive.read(f'{split}.txt').decode('utf-8-sig')
         self.ids = listing.split()[:limit]
         self.augment = augment
+        self.keep_slope = False
         self.packed = not (self.root / 'rgb').is_dir()
         self.archive = None
         self.pid = None
@@ -121,7 +122,9 @@ class Yulin(Dataset):
         valid_t = torch.from_numpy(valid)
         target = torch.from_numpy(y[0]).long()
         if self.augment:
-            x, z = degrade(x, True, valid_t), degrade(z, False, valid_t)
+            x = degrade(x, True, valid_t)
+            if not self.keep_slope:
+                z = degrade(z, False, valid_t)
             turns = random.randrange(4)
             flip = random.random() < .5
 

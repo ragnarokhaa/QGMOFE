@@ -39,6 +39,26 @@ def test_penalty():
     assert not z.grad[..., 2:].any()
 
 
+def test_contrast():
+    z = torch.zeros(1, 10, 10, requires_grad=True)
+    y = torch.zeros_like(z, dtype=torch.long)
+    s = torch.ones_like(z)[:, None]
+    y[0, 0, 0] = 1
+    s[0, 0, 0, 0] = 0
+    y[0, 9, 9] = 255
+    with torch.no_grad():
+        z[0, 0, 1] = 8
+        z[0, 9, 9] = 9
+        z[0, 5, 5] = 3
+    model.slope_contrast(z, y, s).backward()
+    assert z.grad[0, 0, 0] < 0 and z.grad[0, 5, 5] > 0
+    assert z.grad.count_nonzero() == 2
+    z.grad = None
+    empty = model.slope_contrast(z, torch.full_like(y, 255), s)
+    empty.backward()
+    assert empty.item() == 0 and not z.grad.any()
+
+
 def test_calibration():
     with tempfile.TemporaryDirectory() as tmp, patch.object(model, 'ResNet', test_v3.Tiny), patch.dict(
             sys.modules, {'dataset': SimpleNamespace(Yulin=test_v3.synthetic), 'rasterio': SimpleNamespace()}):
@@ -46,20 +66,23 @@ def test_calibration():
             with patch.object(sys, 'argv', ['run.py', mode, '--cpu', '--out', tmp, '--width', '32',
                                             '--workers', '0', '--backbone', 'resnet', '--grid', '8', *args]):
                 run.main()
-        invoke('train', '--epochs', '1', '--footprint', '--hard-negative', '.2', '--pos-weight', '2')
+        invoke('train', '--epochs', '1', '--footprint', '--hard-negative', '.2', '--pos-weight', '2', '--slope-contrast', '.1')
         invoke('train', '--epochs', '2', '--checkpoint', tmp + '/last.pt')
         path = tmp + '/best_calibrated.pt'
         ck = torch.load(path, map_location='cpu', weights_only=True)
         assert ck['config']['footprint'] and ck['hard_negative'] == .2 and ck['pos_weight'] == 2
+        assert ck['keep_slope'] and ck['slope_contrast'] == .1
         rows = [json.loads(line) for line in (Path(tmp) / 'history.jsonl').read_text().splitlines()]
         assert ck['best_cal'] == max(r['val']['recommended']['IoU'] for r in rows)
         invoke('eval', '--checkpoint', path, '--split', 'test', '--calibrated')
         result = json.loads((Path(tmp) / 'test.json').read_text())
+        assert 0 <= result['slope_pixels']['steep_fpr'] <= 1
         assert result['threshold'] == ck['val_threshold'] and 'curve' not in result
 
 
 if __name__ == '__main__':
     torch.set_num_threads(2)
+    test_contrast()
     test_refiner()
     test_penalty()
     test_calibration()

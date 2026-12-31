@@ -417,3 +417,22 @@ def objective(out, y, pos_weight=5., hard_negative=0.):
         total = total + 0.01 * balance
 
     return total
+
+
+def slope_contrast(logits, y, slope):
+    """Extra supervision for pixels contradicting a naive per-pixel slope cutoff.
+
+    Preserve all labels in the base loss. Avoid mining background within two
+    pixels of a footprint, where registration errors are especially plausible.
+    """
+    z = logits.float()
+    steep = slope[:, 0] >= SLOPE_THRESHOLD
+    pos = (y == 1) & ~steep
+    near = F.max_pool2d((y == 1).float()[:, None], 5, 1, 2)[:, 0] > 0
+    neg = (y == 0) & steep & ~near
+    # Use a fixed budget per tile (~1% of area). Padding contributes zero.
+    k = max(1, z.shape[-2] * z.shape[-1] // 100)
+    hard = z.masked_fill(~neg, -torch.inf).flatten(1).topk(k, sorted=False).values
+    # Smooth, bounded gradients even for sparse tiles.
+    miss = (F.softplus(-z) * pos).sum() / pos.sum().clamp_min(1)
+    return 0.5 * (miss + F.softplus(hard).mean())

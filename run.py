@@ -11,7 +11,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 
-from model import QGMoFE, objective
+from model import QGMoFE, objective, slope_contrast, SLOPE_THRESHOLD
 
 STRATA = ('0-10', '10-25', '>25')
 CHECKPOINT_VERSION = 4
@@ -58,7 +58,13 @@ def arguments():
     p.add_argument('--footprint', action='store_true', help='add local slope and subpixel refinement')
     p.add_argument('--hard-negative', type=float, default=0., help='extra false-positive penalty')
     p.add_argument('--calibrated', action='store_true', help='evaluate at checkpoint validation cutoff')
+    p.add_argument('--slope-contrast', type=float, default=0., help='weight for low-slope positives and steep hard backgrounds')
+    p.add_argument('--keep-slope', action='store_true', help='skip slope blur and quantization')
     a = p.parse_args()
+    if not math.isfinite(a.slope_contrast) or a.slope_contrast < 0:
+        p.error('invalid slope contrast weight')
+    if a.slope_contrast and a.rgb_only:
+        p.error('slope contrast requires slope supervision')
     if not math.isfinite(a.hard_negative) or a.hard_negative < 0:
         p.error('invalid hard-negative weight')
     if a.calibrated and (a.mode != 'eval' or a.scan or a.threshold != .5):
@@ -114,6 +120,8 @@ def main():
     if a.checkpoint:
         ck = torch.load(a.checkpoint, map_location='cpu', weights_only=True)
         config = ck['config']
+        a.slope_contrast = ck.get('slope_contrast', 0.)
+        a.keep_slope = ck.get('keep_slope', False)
         a.hard_negative = ck.get('hard_negative', 0.)
         if a.calibrated:
             if 'val_threshold' not in ck:
@@ -137,6 +145,8 @@ def main():
     def loader(split):
         train = split == 'train'
         ds = Yulin(a.data, split, augment=train, limit=a.limit)
+        if train and (a.keep_slope or a.slope_contrast) and hasattr(ds, 'keep_slope'):
+            ds.keep_slope = True
         sampler = None
         if world > 1:
             sampler = DistributedSampler(ds, seed=a.seed) if train else range(rank, len(ds), world)
@@ -149,7 +159,7 @@ def main():
         if not train and world > 1:
             for buf in net.buffers():
                 dist.broadcast(buf, 0)
-        totals = torch.zeros(5 + 4 * len(STRATA), device=device, dtype=torch.float64)
+        totals = torch.zeros(9 + 4 * len(STRATA), device=device, dtype=torch.float64)
         peak = torch.zeros((), device=device)
         retries = 0
         scan = a.scan or (not train and a.mode == 'train')
@@ -174,7 +184,10 @@ def main():
                 def forward(amp):
                     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
                         out = (model if train else net)(x, s, valid[:, None])
-                    return out, objective(out, y, a.pos_weight, a.hard_negative)
+                    loss = objective(out, y, a.pos_weight, a.hard_negative)
+                    if a.slope_contrast:
+                        loss = loss + a.slope_contrast * slope_contrast(out['logits'], y, s)
+                    return out, loss
 
                 if train:
                     context = f'epoch={epoch} rank={rank} batch={i + 1} samples={names}'
@@ -188,6 +201,12 @@ def main():
                 logits = out['logits'].detach().float()
                 pred = (logits > cutoff) & valid
                 truth = y == 1
+                if not train:
+                    steep = s[:, 0] >= SLOPE_THRESHOLD
+                    low_target = truth & ~steep
+                    high_bg = (y == 0) & steep
+                    totals[-4:] += torch.stack([(pred & low_target).sum(), low_target.sum(),
+                                                (pred & high_bg).sum(), high_bg.sum()])
                 if scan:
                     ids = torch.bucketize(logits[valid], edges) + truth[valid].long() * bins_n
                     hist += torch.bincount(ids, minlength=2 * bins_n)
@@ -237,6 +256,11 @@ def main():
                                     recall=stp / max(1, st))
         metrics['strata'] = strata
         metrics['threshold'] = a.threshold
+        if not train:
+            hit, low, fp, bg = values[-4:]
+            metrics['slope_pixels'] = dict(low_target=int(low), steep_background=int(bg),
+                                           low_recall=hit / low if low else None,
+                                           steep_fpr=fp / bg if bg else None)
         if train:
             if world > 1:
                 dist.all_reduce(peak, op=dist.ReduceOp.MAX)
@@ -298,6 +322,7 @@ def main():
                     state = dict(version=CHECKPOINT_VERSION, stale=stale, warmup=warmup_epochs,
                                  config=config, pos_weight=a.pos_weight, model=net.state_dict(),
                                  epoch=epoch, best=best, hard_negative=a.hard_negative,
+                                 slope_contrast=a.slope_contrast, keep_slope=bool(a.keep_slope or a.slope_contrast),
                                  best_cal=best_cal, val_threshold=calibrated['threshold'])
                     if improved_cal:
                         save(state, a.out / 'best_calibrated.pt')

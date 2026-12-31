@@ -1,3 +1,20 @@
+## 玉林新增实验 C · 低坡度建筑与高坡度背景
+
+从本地 Yulin512_GE25 的 manifest.csv 按原顺序筛出 train 后每隔 61 片抽取一张，共 130 张。351,534 个目标像元中有 161,930 个低于 25°。10,912,222 个达到 25° 的有效像元中有 10,722,618 个属于背景。这是样本统计，不能代表模型误检率。
+
+先按下节安装环境、设置 DATA 和 WEIGHTS 并检查数据。在本分支新建运行目录。下面两个实验保持相同的骨干、细化头、正类权重、原始坡度和随机种子，只改变附加损失。默认关闭额外的 --hard-negative，避免叠加背景惩罚。
+
+```bash
+python test_yulin.py
+python run.py smoke --data "$DATA" --grid 32 --footprint --pos-weight 2 --slope-contrast 0.1 --epochs 1
+python run.py train --data "$DATA" --weights "$WEIGHTS" --grid 32 --batch 4 --seed 42 --footprint --pos-weight 2 --keep-slope --out runs/control
+python run.py train --data "$DATA" --weights "$WEIGHTS" --grid 32 --batch 4 --seed 42 --footprint --pos-weight 2 --keep-slope --slope-contrast 0.1 --out runs/contrast
+```
+
+--slope-contrast 大于零时自动保留原始坡度，继续同步旋转、翻转并增强光学影像。附加损失等权计算低坡度前景的正类 BCE 和高坡度背景中得分最高的像元的负类 BCE。每片负样本预算为总像元数的 1%，不足时按零补齐。只在附加负样本挖掘中跳过目标周围两像元，减轻轮廓偏移影响。推理不使用标签筛选，也不按坡度裁剪结果。续训恢复原有损失配置，切换方案请重新训练。
+
+比较两组 history.jsonl 中的 val.IoU、precision、recall（固定阈值 0.5），同时查看 val.slope_pixels.low_recall（低坡度前景召回率）与 steep_fpr（高坡度背景中误报的比例）。两个诊断值使用当前评估阈值。另比较 val.recommended.IoU，选定方案后用对应 best_calibrated.pt 加 --calibrated 评测一次 test。0.1 是待验证的初始权重，尚无完整训练增益结论。
+
 # 玉林坡度建筑实验 · H100 / H200
 
 [数据说明](https://huggingface.co/datasets/Ragnarokhaa/Yulin-Slope-Building/blob/main/README.txt)给出的有效前景占比为 1.053%。目标为轮廓内 DSM 平均坡度 ≥25° 的建筑，低坡度屋顶像元也可能属于前景。数据为自动初标，可能存在错位和漏标。保持原始空间划分，buffer 不参与训练。全市误报率需要另行采样无目标区域。
