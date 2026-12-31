@@ -55,7 +55,16 @@ def arguments():
     p.add_argument('--fp32', action='store_true')
     p.add_argument('--threshold', type=float, default=.5, help='evaluation probability cutoff')
     p.add_argument('--scan', action='store_true', help='validation-only threshold search')
+    p.add_argument('--footprint', action='store_true', help='add local slope and subpixel refinement')
+    p.add_argument('--hard-negative', type=float, default=0., help='extra false-positive penalty')
+    p.add_argument('--calibrated', action='store_true', help='evaluate at checkpoint validation cutoff')
     a = p.parse_args()
+    if not math.isfinite(a.hard_negative) or a.hard_negative < 0:
+        p.error('invalid hard-negative weight')
+    if a.calibrated and (a.mode != 'eval' or a.scan or a.threshold != .5):
+        p.error('--calibrated requires eval without --scan or a manual cutoff')
+    if a.footprint and a.rgb_only:
+        p.error('--footprint requires slope')
     if a.scan and (a.mode != 'eval' or a.split != 'val'):
         p.error('--scan requires eval --split val')
     if not 0 < a.threshold < 1 or (a.mode != 'eval' and a.threshold != .5) or a.patience < 0 or a.warmup < 0:
@@ -100,11 +109,16 @@ def main():
         a.out.mkdir(parents=True, exist_ok=True)
     if a.mode == 'train' and not a.checkpoint and (a.out / 'last.pt').exists():
         raise FileExistsError('Select another --out or resume with --checkpoint last.pt')
-    config = dict(backbone=a.backbone, width=a.width, grid=a.grid, rgb_only=a.rgb_only, top_k=a.top_k)
+    config = dict(backbone=a.backbone, width=a.width, grid=a.grid, rgb_only=a.rgb_only, top_k=a.top_k, footprint=a.footprint)
     ck = {}
     if a.checkpoint:
         ck = torch.load(a.checkpoint, map_location='cpu', weights_only=True)
         config = ck['config']
+        a.hard_negative = ck.get('hard_negative', 0.)
+        if a.calibrated:
+            if 'val_threshold' not in ck:
+                raise ValueError('No stored validation cutoff. Run eval --split val --scan first and pass --threshold.')
+            a.threshold = ck['val_threshold']
         a.pos_weight = ck.get('pos_weight', a.pos_weight)
     init = not ck and a.mode == 'train' and config['backbone'] == 'dino'
     if init and world > 1 and rank:
@@ -138,8 +152,9 @@ def main():
         totals = torch.zeros(5 + 4 * len(STRATA), device=device, dtype=torch.float64)
         peak = torch.zeros((), device=device)
         retries = 0
+        scan = a.scan or (not train and a.mode == 'train')
         cutoff = math.log(a.threshold / (1 - a.threshold))
-        if a.scan:
+        if scan:
             thresholds = [i / 100 for i in range(10, 91, 5)]
             edges = torch.tensor([math.log(t / (1 - t)) for t in thresholds], device=device)
             bins_n = len(thresholds) + 1
@@ -159,7 +174,7 @@ def main():
                 def forward(amp):
                     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
                         out = (model if train else net)(x, s, valid[:, None])
-                    return out, objective(out, y, a.pos_weight)
+                    return out, objective(out, y, a.pos_weight, a.hard_negative)
 
                 if train:
                     context = f'epoch={epoch} rank={rank} batch={i + 1} samples={names}'
@@ -173,7 +188,7 @@ def main():
                 logits = out['logits'].detach().float()
                 pred = (logits > cutoff) & valid
                 truth = y == 1
-                if a.scan:
+                if scan:
                     ids = torch.bucketize(logits[valid], edges) + truth[valid].long() * bins_n
                     hist += torch.bincount(ids, minlength=2 * bins_n)
                 tp_i = (pred & truth).sum((1, 2))
@@ -226,7 +241,7 @@ def main():
             if world > 1:
                 dist.all_reduce(peak, op=dist.ReduceOp.MAX)
             metrics.update(peak_grad_norm=peak.item(), fp32_retries=retries)
-        if a.scan:
+        if scan:
             if world > 1:
                 dist.all_reduce(hist)
             neg, pos = hist.view(2, -1).tolist()
@@ -256,6 +271,7 @@ def main():
             opt.load_state_dict(ck.pop('optimizer'))
             scheduler.load_state_dict(ck['scheduler'])
         best = ck.get('best', -1)
+        best_cal = ck.get('best_cal', -1.)
         train_dl = loader('train')
         val_dl = loader('val')
         for epoch in range(ck.get('epoch', 0) + 1, a.epochs + 1):
@@ -269,6 +285,9 @@ def main():
             improved = val['IoU'] > best
             stale = 0 if improved else stale + 1
             best = max(best, val['IoU'])
+            calibrated = val.get('recommended', val)
+            improved_cal = calibrated['IoU'] > best_cal
+            best_cal = max(best_cal, calibrated['IoU'])
             if rank == 0:
                 row = dict(epoch=epoch, train_lrs=rates, stale=stale, train=train, val=val,
                            lr=opt.param_groups[0]['lr'])
@@ -278,7 +297,10 @@ def main():
                         f.write(json.dumps(row) + '\n')
                     state = dict(version=CHECKPOINT_VERSION, stale=stale, warmup=warmup_epochs,
                                  config=config, pos_weight=a.pos_weight, model=net.state_dict(),
-                                 epoch=epoch, best=best)
+                                 epoch=epoch, best=best, hard_negative=a.hard_negative,
+                                 best_cal=best_cal, val_threshold=calibrated['threshold'])
+                    if improved_cal:
+                        save(state, a.out / 'best_calibrated.pt')
                     if improved:
                         save(state, a.out / 'best.pt')
                     save(dict(**state, optimizer=opt.state_dict(), scheduler=scheduler.state_dict()),

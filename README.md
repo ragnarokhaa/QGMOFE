@@ -1,3 +1,41 @@
+# 玉林坡度建筑实验 · H100 / H200
+
+[数据说明](https://huggingface.co/datasets/Ragnarokhaa/Yulin-Slope-Building/blob/main/README.txt)给出的有效前景占比为 1.053%。目标为轮廓内 DSM 平均坡度 ≥25° 的建筑，低坡度屋顶像元也可能属于前景。数据为自动初标，可能存在错位和漏标。保持原始空间划分，buffer 不参与训练。全市误报率需要另行采样无目标区域。
+
+## 数据检查与训练
+
+已有数据可跳过下载。DATA 指向同时包含 Yulin512.zip、manifest.csv 和四个分区清单的目录，也可直接指向含清单的 ZIP。单卡示例使用相同的网格、种子和批量比较两组，--grid 32 限制高分辨率注意力的 K/V 数量，区别于原来的全局配置。
+
+```bash
+python -m pip install -r requirements.txt huggingface_hub
+export DATA=/data/Yulin/data
+export WEIGHTS=/data/Yulin/weights/model.safetensors
+hf download Ragnarokhaa/Yulin-Slope-Building --repo-type dataset --revision 5c06a75e18d8f6f0d8863da268a94bc93ac4346a --local-dir "$DATA"
+(cd "$DATA" && sha256sum -c SHA256.txt)
+python check.py "$DATA"
+python test_yulin.py
+python run.py smoke --data "$DATA" --grid 32 --footprint --pos-weight 2 --hard-negative 0.2 --epochs 1
+
+# A 基线
+python run.py train --data "$DATA" --weights "$WEIGHTS" --grid 32 --batch 4 --seed 42 --out runs/base
+
+# B 玉林实验组
+python run.py train --data "$DATA" --weights "$WEIGHTS" --grid 32 --batch 4 --seed 42 --out runs/yulin --footprint --pos-weight 2 --hard-negative 0.2
+```
+
+- --footprint 用初步预测概率对局部坡度加权，参考约 2、14、30 像元范围内的平均坡度与 25° 的差值。它近似局部轮廓，无法分开所有相邻建筑。残差分支为每个半分辨率位置预测四个子像元修正值，初始化时修正为零。只使用输入坡度和网络预测，忽略无效区。
+- --hard-negative 额外惩罚高置信度的背景误检。正类权重从 5 调到 2 是待验证的起点，需同时观察召回率。建议先跑仅改权重、再加误检项、最后加细化分支的消融，每组使用独立输出目录。可加 --rgb-only 做光学对照，移除 --footprint。
+- 两组均逐轮在验证集扫描 0.10 至 0.90 的阈值，步长 0.05。best.pt、学习率调度与早停仍按 0.5 的 IoU。best_calibrated.pt 单独按验证集最佳 IoU 保存轮次及阈值。比较 history.jsonl 的 val.IoU 与 val.recommended.IoU，区分模型变化与阈值收益。选定方案后再评测测试集。
+- 从 last.pt 续训自动恢复模型及损失配置。旧 v4 权重不包含细化层，新实验需从预训练骨干重新训练。已有 v4 权重可按下文手动扫描验证集。
+
+```bash
+python run.py train --data "$DATA" --out runs/yulin --checkpoint runs/yulin/last.pt --epochs 80
+python run.py eval --data "$DATA" --checkpoint runs/yulin/best.pt --split test --out runs/yulin/fixed
+python run.py eval --data "$DATA" --checkpoint runs/yulin/best_calibrated.pt --calibrated --split test --out runs/yulin/calibrated --export
+```
+
+---
+
 # QG-MoFE 玉林建筑分割 · H100 (v4 改进版)
 
 输入为 512×512 的 RGB 和 DSM 表面坡度，目标为轮廓内平均坡度 ≥25° 的建筑全轮廓。模型不按像元重新截断坡度。只在有效区域内评估。保留原始 train / val / test 空间划分 7883 / 1700 / 1626，排除 340 个 buffer。所有切片均含目标，不能据此估计全市无目标区域的误报率。
