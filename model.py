@@ -222,8 +222,34 @@ class MoFE(nn.Module):
         return fused, torch.cat([a, b], 1), p, p_dense
 
 
+class FootprintRefiner(nn.Module):
+    """Local slope evidence weighted by predicted foreground, never ground truth."""
+    def __init__(self, channels):
+        super().__init__()
+        self.detail = nn.Sequential(conv(channels + 4, channels),
+                                    nn.Conv2d(channels, 4, 1), nn.PixelShuffle(2))
+        # Begin with the original bilinear predictions.
+        nn.init.zeros_(self.detail[1].weight)
+        nn.init.zeros_(self.detail[1].bias)
+
+    def forward(self, features, coarse, slope, valid):
+        v = valid.float()
+        confidence = coarse.detach().float().sigmoid()
+        mass = F.avg_pool2d(v, 2)
+        moment = F.avg_pool2d(v * slope.float(), 2)
+        cues = [confidence]
+        for k in (1, 7, 15):
+            def pool(t):
+                return F.avg_pool2d(t, k, 1, k // 2)
+            den = pool(mass * confidence)
+            mean = pool(moment * confidence) / den.clamp_min(1e-6)
+            cues.append(torch.where(den > 1e-6, (mean - SLOPE_THRESHOLD) * 3, 0.))
+        z = torch.cat([features, torch.cat(cues, 1).to(features.dtype)], 1)
+        return resize(coarse, slope.shape[-2:]) + self.detail(z) * v
+
+
 class QGMoFE(nn.Module):
-    def __init__(self, backbone='dino', width=256, grid=0, rgb_only=False, pretrained=False, weights=None, top_k=0):
+    def __init__(self, backbone='dino', width=256, grid=0, rgb_only=False, pretrained=False, weights=None, top_k=0, footprint=False):
         super().__init__()
         if not 0 <= top_k <= 4:
             raise ValueError('top_k must be between 0 and 4 (0 or 4 means dense routing)')
@@ -278,6 +304,7 @@ class QGMoFE(nn.Module):
         self.neck = conv(4 * width, width)
         self.refine = conv(refine_in, d_half)
         self.head = nn.Conv2d(d_half, 1, 1)
+        self.footprint = FootprintRefiner(d_half) if footprint and not rgb_only else None
 
     def forward(self, x, s, valid=None):
         size = x.shape[-2:]
@@ -324,11 +351,15 @@ class QGMoFE(nn.Module):
         neck = resize(self.neck(combine(pyramid)), half_size)
         skips = [neck, opt_h] if self.rgb_only else [neck, opt_h, geo_h]
         refined = self.refine(torch.cat(skips, dim=1)) * v_half
-        out['logits'] = resize(self.head(refined), size)[:, 0]
+        coarse = self.head(refined)
+        if self.footprint is not None:
+            out['logits'] = self.footprint(refined, coarse, s, valid)[:, 0]
+        else:
+            out['logits'] = resize(coarse, size)[:, 0]
         return out
 
 
-def objective(out, y, pos_weight=5.):
+def objective(out, y, pos_weight=5., hard_negative=0.):
     valid = y != 255
     valid_f = valid.float()
     target = (y == 1).float()
@@ -347,6 +378,12 @@ def objective(out, y, pos_weight=5.):
         return ce(logits, target, valid_f) + overlap_loss
 
     total = seg(out['logits'])
+    if hard_negative:
+        # Focus on confident false positives. Bound their influence for noisy labels.
+        logits = out['logits'].float()
+        w = logits.detach().sigmoid().square() * (y == 0)
+        penalty = (w * F.softplus(logits)).sum() / (w.sum() + target.sum()).clamp_min(1.)
+        total = total + hard_negative * penalty
     if out.get('aux'):
         aux_weight = 0.5 / len(out['aux'])
         for a in out['aux']:
